@@ -1,8 +1,9 @@
-import React, { useEffect } from 'react';
-import * as Linking from 'expo-linking';
+import React from 'react';
+import { View, ActivityIndicator } from 'react-native'; // <--- Importamos esto
 import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
-import { Alert } from 'react-native';
+import * as Linking from 'expo-linking';
+import { Ionicons } from '@expo/vector-icons';
 
 // Tus pantallas
 import HomeScreen from './screens/HomeScreen';
@@ -12,56 +13,74 @@ import SettingsScreen from './screens/SettingsScreen';
 
 const Tab = createBottomTabNavigator();
 
-// Configuración del prefijo para Deep Linking
 const prefix = Linking.createURL('/');
 
 export default function App() {
-  const url = Linking.useURL();
-
-  useEffect(() => {
-    if (url) {
-      handleDeepLink(url);
-    }
-  }, [url]);
-
-  const handleDeepLink = (url) => {
-    const { hostname, path, queryParams } = Linking.parse(url);
-    
-    console.log(`Link detectado! Host: ${hostname}, Path: ${path}, Params:`, queryParams);
-
-    // Ejemplo: noviaapp://request?from=Alex
-    if (path === 'request' || hostname === 'request') {
-      const sender = queryParams?.from || 'Alguien';
-      Alert.alert(
-        "¡Nueva Petición! ❤️",
-        `${sender} quiere que seáis novios intermitentes. ¿Aceptas?`,
-        [
-          { text: "Ahora no...", style: "cancel" },
-          { text: "¡SÍ! 😍", onPress: () => console.log("Aceptado vía Link") }
-        ]
-      );
-    }
-  };
-
+  
   const linking = {
     prefixes: [prefix, 'noviaapp://'],
     config: {
       screens: {
-        '💑 Inicio': 'home',
-        '🕓 Historial': 'history',
-        '💌 Mensajes': 'messages',
-        '⚙️ Ajustes': 'settings',
+        Home: 'home',
+        Timeline: 'history',
+        Messages: 'messages',
+        Settings: 'settings',
       },
     },
   };
 
+  // PANTALLA DE CARGA SIMPLE (Para evitar el error)
+  const renderLoading = () => (
+    <View style={{flex: 1, justifyContent: 'center', alignItems: 'center'}}>
+      <ActivityIndicator size="large" color="#e91e63" />
+    </View>
+  );
+
   return (
-    <NavigationContainer linking={linking} fallback={<HomeScreen />}>
-      <Tab.Navigator screenOptions={{ headerShown: false }}>
-        <Tab.Screen name="💑 Inicio" component={HomeScreen} />
-        <Tab.Screen name="🕓 Historial" component={TimelineScreen} />
-        <Tab.Screen name="💌 Mensajes" component={MessagesScreen} />
-        <Tab.Screen name="⚙️ Ajustes" component={SettingsScreen} />
+    // CAMBIO AQUÍ: fallback={renderLoading()} en lugar de <HomeScreen />
+    <NavigationContainer linking={linking} fallback={renderLoading()}>
+      <Tab.Navigator
+        screenOptions={({ route }) => ({
+          headerShown: false,
+          tabBarActiveTintColor: '#e91e63',
+          tabBarInactiveTintColor: 'gray',
+          tabBarIcon: ({ focused, color, size }) => {
+            let iconName;
+
+            if (route.name === 'Home') {
+              iconName = focused ? 'heart' : 'heart-outline';
+            } else if (route.name === 'Timeline') {
+              iconName = focused ? 'time' : 'time-outline';
+            } else if (route.name === 'Messages') {
+              iconName = focused ? 'chatbubbles' : 'chatbubbles-outline';
+            } else if (route.name === 'Settings') {
+              iconName = focused ? 'settings' : 'settings-outline';
+            }
+
+            return <Ionicons name={iconName} size={size} color={color} />;
+          },
+        })}
+      >
+        <Tab.Screen 
+          name="Home" 
+          component={HomeScreen} 
+          options={{ title: 'Inicio' }} 
+        />
+        <Tab.Screen 
+          name="Timeline" 
+          component={TimelineScreen} 
+          options={{ title: 'Historial' }} 
+        />
+        <Tab.Screen 
+          name="Messages" 
+          component={MessagesScreen} 
+          options={{ title: 'Chat' }} 
+        />
+        <Tab.Screen 
+          name="Settings" 
+          component={SettingsScreen} 
+          options={{ title: 'Ajustes' }} 
+        />
       </Tab.Navigator>
     </NavigationContainer>
   );
