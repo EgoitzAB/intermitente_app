@@ -1,181 +1,98 @@
 import React, { useState, useCallback } from 'react';
-import { View, Text, StyleSheet, FlatList, ActivityIndicator, RefreshControl } from 'react-native';
+import { View, Text, StyleSheet, FlatList } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
+import { getPartners } from '../src/utils/partners';
+
+// Traductor de estados a texto humano para el historial
+const translateStatus = (status) => {
+    switch(status) {
+        case 'WAITING': return "🔗 Enlace de conexión creado";
+        case 'FRIENDS': return "👋 Conexión establecida";
+        case 'PENDING': return "⏳ Petición enviada / recibida";
+        case 'COUPLE': return "❤️ Relación aceptada (Nivel subido)";
+        default: return "Estado desconocido";
+    }
+};
 
 export default function TimelineScreen() {
-  const [history, setHistory] = useState([]);
-  const [loading, setLoading] = useState(true); // ✅ Recuperado
-  const [error, setError] = useState(null);     // ✅ Recuperado
-  const [refreshing, setRefreshing] = useState(false);
+  const [historyEvents, setHistoryEvents] = useState([]);
+  const [partnerName, setPartnerName] = useState("tu vínculo");
 
-  const loadHistory = async () => {
-    try {
-      setError(null);
-      
-      // Obtenemos el historial guardado en el móvil
-      const storedHistory = await AsyncStorage.getItem('history');
-      
-      if (storedHistory) {
-        // Parseamos el JSON (texto a array)
-        const parsedHistory = JSON.parse(storedHistory);
-        setHistory(parsedHistory);
-      } else {
-        setHistory([]); // Si no hay nada, array vacío
-      }
-    } catch (e) {
-      console.error(e);
-      setError("No se pudo cargar el historial local.");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  };
-
-  // Se ejecuta cada vez que entras a la pestaña "Historial"
   useFocusEffect(
     useCallback(() => {
-      setLoading(true); // Mostramos carga al cambiar de pestaña
-      loadHistory();
+      const loadTimeline = async () => {
+        const activeId = await AsyncStorage.getItem('active_partner_id');
+        
+        if (activeId) {
+          const partnersList = await getPartners();
+          const current = partnersList.find(p => p.id === activeId);
+          if (current) setPartnerName(current.name);
+
+          // Leemos la caja nueva que guarda solo los eventos de estado
+          const storedTimeline = await AsyncStorage.getItem(`timeline_${activeId}`);
+          if (storedTimeline) {
+            setHistoryEvents(JSON.parse(storedTimeline));
+          } else {
+            setHistoryEvents([]);
+          }
+        } else {
+          setHistoryEvents([]);
+          setPartnerName("nadie");
+        }
+      };
+      loadTimeline();
     }, [])
   );
 
-  const onRefresh = () => {
-    setRefreshing(true);
-    loadHistory();
-  };
-
-  const renderItem = ({ item }) => (
-    <View style={styles.item}>
-      <Text style={styles.date}>
-        {new Date(item.date).toLocaleDateString()} - {new Date(item.date).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
-      </Text>
-      <View style={styles.row}>
-        <Text style={styles.emoji}>
-          {item.state === 'COUPLE' ? "💖" : 
-           item.state === 'FRIENDS' ? "💔" : 
-           item.state === 'PENDING' ? "📩" : "❓"}
-        </Text>
-        <Text style={styles.statusText}>
-          {item.state === 'COUPLE' ? "Empezasteis una relación" : 
-           item.state === 'FRIENDS' ? "Volvisteis a ser amigos" : 
-           item.state === 'PENDING' ? "Se envió una petición" : "Estado desconocido"}
-        </Text>
+  const renderItem = ({ item, index }) => (
+    <View style={styles.timelineItem}>
+      {/* Círculo decorativo de la línea del tiempo */}
+      <View style={styles.timelineDot} />
+      {/* Línea conectora (se oculta en el último elemento) */}
+      {index !== historyEvents.length - 1 && <View style={styles.timelineLine} />}
+      
+      <View style={styles.content}>
+          <Text style={styles.date}>
+            {new Date(item.date).toLocaleString([], { dateStyle: 'long', timeStyle: 'short' })}
+          </Text>
+          <Text style={styles.message}>
+            {translateStatus(item.status)}
+          </Text>
       </View>
     </View>
   );
 
-  // 1. Estado de Carga
-  if (loading && !refreshing) {
-    return (
-      <View style={[styles.container, styles.center]}>
-        <ActivityIndicator size="large" color="#e91e63" />
-        <Text style={{marginTop: 10, color: '#888'}}>Cargando recuerdos...</Text>
-      </View>
-    );
-  }
-
-  // 2. Estado de Error
-  if (error) {
-    return (
-      <View style={[styles.container, styles.center]}>
-        <Text style={styles.errorText}>❌ {error}</Text>
-        <Text onPress={loadHistory} style={styles.retryText}>Toca para reintentar</Text>
-      </View>
-    );
-  }
-
-  // 3. Estado con Datos (o vacío)
   return (
     <View style={styles.container}>
-      <Text style={styles.title}>🕓 Historial</Text>
+      <Text style={styles.header}>Línea Temporal 🕰️</Text>
+      <Text style={styles.subtitle}>Tu historia con {partnerName}</Text>
       
-      {history.length === 0 ? (
-        <View style={styles.center}>
-          <Text style={styles.empty}>Aún no hay historia que contar...</Text>
-          <Text style={styles.emptySub}>Cambia vuestro estado en Inicio para ver registros aquí.</Text>
-        </View>
-      ) : (
+      {historyEvents.length > 0 ? (
         <FlatList
-          data={history}
-          keyExtractor={(item, index) => index.toString()}
+          data={historyEvents}
+          keyExtractor={(item) => item.id}
           renderItem={renderItem}
-          refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={['#e91e63']} />
-          }
-          contentContainerStyle={{ paddingBottom: 20 }}
+          contentContainerStyle={{ paddingBottom: 50, paddingLeft: 10, marginTop: 20 }}
         />
+      ) : (
+        <Text style={styles.emptyText}>No hay hitos registrados con {partnerName} todavía.</Text>
       )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    padding: 20,
-    backgroundColor: '#fff',
-    paddingTop: 50,
-  },
-  center: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  title: {
-    fontSize: 28,
-    fontWeight: 'bold',
-    marginBottom: 20,
-    color: '#880e4f',
-    textAlign: 'center',
-  },
-  item: {
-    padding: 15,
-    borderLeftWidth: 4,
-    borderLeftColor: '#e91e63',
-    backgroundColor: '#fce4ec',
-    marginBottom: 10,
-    borderRadius: 8,
-    elevation: 1,
-  },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 5,
-  },
-  date: {
-    fontSize: 12,
-    color: '#888',
-    marginBottom: 5,
-  },
-  emoji: {
-    fontSize: 20,
-    marginRight: 10,
-  },
-  statusText: {
-    fontSize: 16,
-    color: '#333',
-    fontWeight: '500',
-  },
-  errorText: {
-    color: 'red',
-    fontSize: 16,
-    marginBottom: 10,
-  },
-  retryText: {
-    color: '#e91e63',
-    textDecorationLine: 'underline',
-  },
-  empty: {
-    fontSize: 18,
-    color: '#aaa',
-    fontStyle: 'italic',
-    marginBottom: 10,
-  },
-  emptySub: {
-    fontSize: 14,
-    color: '#ccc',
-    textAlign: 'center',
-    paddingHorizontal: 40,
-  }
+  container: { flex: 1, backgroundColor: '#fdf2f8', padding: 20 },
+  header: { fontSize: 28, fontWeight: 'bold', marginTop: 40, color: '#880e4f' },
+  subtitle: { fontSize: 16, color: '#666', marginBottom: 20 },
+  
+  timelineItem: { flexDirection: 'row', marginBottom: 30, position: 'relative' },
+  timelineDot: { width: 16, height: 16, borderRadius: 8, backgroundColor: '#e91e63', zIndex: 1, marginTop: 4 },
+  timelineLine: { position: 'absolute', top: 20, left: 7, width: 2, height: '150%', backgroundColor: '#f8bbd0', zIndex: 0 },
+  
+  content: { marginLeft: 20, flex: 1 },
+  date: { fontSize: 12, color: '#999', marginBottom: 5, fontWeight: 'bold' },
+  message: { fontSize: 16, color: '#333', fontWeight: '500' },
+  emptyText: { textAlign: 'center', marginTop: 50, color: '#aaa', fontSize: 16 }
 });

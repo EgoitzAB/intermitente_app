@@ -4,6 +4,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
 import CryptoJS from 'crypto-js';
 import { apiFetch } from '../src/api/client';
+import { getPartners } from '../src/utils/partners';
+import { getCustomModes, getTheme, MODES } from '../src/utils/modes';
 
 export default function MessagesScreen() {
   const [status, setStatus] = useState(null);
@@ -12,37 +14,46 @@ export default function MessagesScreen() {
   const [secretKey, setSecretKey] = useState(null);
   const [quickMessages, setQuickMessages] = useState([]);
 
-  // Cargar datos al enfocar la pantalla
   useFocusEffect(
     useCallback(() => {
       const loadLocal = async () => {
         const currentStatus = await AsyncStorage.getItem('current_status');
-        const pid = await AsyncStorage.getItem('active_partner_id'); // Aseguramos usar el ID activo
+        const pid = await AsyncStorage.getItem('active_partner_id');
         const key = await AsyncStorage.getItem('secret_key');
         
         setStatus(currentStatus || 'WAITING');
         setPairId(pid);
         setSecretKey(key);
 
-        // Cargar mensajes personalizados
-        const savedMsgs = await AsyncStorage.getItem('custom_quick_messages');
-        if (savedMsgs) setQuickMessages(JSON.parse(savedMsgs));
-        else setQuickMessages(["¿Quedamos hoy? 🍺", "Tenemos que hablar..."]);
-
-        // Cargar historial ESPECÍFICO de esta persona
+        let currentMode = MODES.INTERMITTENT;
         if (pid) {
-            const storedChat = await AsyncStorage.getItem(`chat_history_${pid}`);
-            if (storedChat) setChatHistory(JSON.parse(storedChat));
-            else setChatHistory([]); // Limpiar si es un chat nuevo
+           const list = await getPartners();
+           const currentPartner = list.find(p => p.id === pid);
+           if (currentPartner && currentPartner.mode) {
+               currentMode = currentPartner.mode;
+           }
+           
+           const storedChat = await AsyncStorage.getItem(`chat_history_${pid}`);
+           if (storedChat) setChatHistory(JSON.parse(storedChat));
+           else setChatHistory([]);
         } else {
-            setChatHistory([]); // Si no hay nadie seleccionado
+           setChatHistory([]);
+        }
+
+        // --- CARGAR MENSAJES RÁPIDOS DEL MODO ACTUAL ---
+        const cModes = await getCustomModes();
+        const savedMsgs = await AsyncStorage.getItem(`quick_messages_${currentMode}`);
+        if (savedMsgs) {
+            setQuickMessages(JSON.parse(savedMsgs));
+        } else {
+            const theme = getTheme(currentMode, cModes);
+            setQuickMessages(theme.defaultMessages || ["¡Hola! 👋"]);
         }
       };
       loadLocal();
     }, [])
   );
 
-  // Refrescar el chat visualmente cada segundo (Polling visual)
   useEffect(() => {
     if (!pairId) return;
     const loadChat = async () => {
@@ -54,23 +65,14 @@ export default function MessagesScreen() {
   }, [pairId]);
 
   const sendQuickMessage = async (msg) => {
-    if (!pairId || !secretKey) {
-      Alert.alert("Error", "Falta vinculación o clave. Selecciona un contacto en Inicio.");
-      return;
-    }
+    if (!pairId || !secretKey) return Alert.alert("Error", "Falta vinculación o clave.");
 
     try {
-      // 1. UI Optimista
-      const newMessage = { 
-        id: Date.now(), text: msg, isMe: true, date: new Date().toISOString(), status: 'sent' 
-      };
+      const newMessage = { id: Date.now(), text: msg, isMe: true, date: new Date().toISOString(), status: 'sent' };
       const updatedChat = [newMessage, ...chatHistory];
       setChatHistory(updatedChat);
-      
-      // Guardar en el buzón ESPECÍFICO
       await AsyncStorage.setItem(`chat_history_${pairId}`, JSON.stringify(updatedChat));
 
-      // 2. Enviar Cifrado
       const encryptedText = CryptoJS.AES.encrypt(msg, secretKey).toString();
       await apiFetch('/messages/send', {
         method: 'POST',
@@ -78,7 +80,7 @@ export default function MessagesScreen() {
       });
 
     } catch (error) {
-      if (error.status === 429) Alert.alert("⛔ Buzón Lleno", "Tu pareja tiene mensajes pendientes de leer.");
+      if (error.status === 429) Alert.alert("⛔ Buzón Lleno", "El otro usuario tiene mensajes sin leer.");
       else Alert.alert("❌ Error", "Fallo de conexión.");
     }
   };
@@ -140,7 +142,6 @@ export default function MessagesScreen() {
   );
 }
 
-// ... Estilos exactamente iguales a los que tenías antes en MessagesScreen
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#fdf2f8' },
   header: { paddingTop: 50, paddingBottom: 15, backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#fce4ec', alignItems: 'center' },
