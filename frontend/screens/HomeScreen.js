@@ -1,125 +1,254 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Share, Alert } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Share, Alert, ScrollView } from 'react-native';
 import * as Animatable from 'react-native-animatable';
 import * as Linking from 'expo-linking';
 import { LinearGradient } from 'expo-linear-gradient';
 import Animated, { useSharedValue, useAnimatedStyle, withSpring } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useNavigation, useFocusEffect } from '@react-navigation/native'; // <--- IMPORTANTE: Navegación
+import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { apiFetch } from '../src/api/client';
 import 'react-native-get-random-values';
 import { v4 as uuidv4 } from 'uuid';
-import CryptoJS from "crypto-js";
-import { getTheme, MODES } from '../src/utils/modes'; // <--- IMPORTANTE: Tu archivo de modos
+import CryptoJS from "crypto-js"; // SE USA para desencriptar mensajes entrantes
+import { getTheme, MODES } from '../src/utils/modes';
+import { getPartners, addPartner, updatePartnerStatus } from '../src/utils/partners';
+import { UI_STYLES, getUITheme } from '../src/utils/uiThemes';
 
 export default function HomeScreen() {
-  const navigation = useNavigation(); // Para poder ir a Ajustes
+  const navigation = useNavigation();
+  
+  // Estados de UI y Lógica
   const [status, setStatus] = useState('WAITING');
   const [pairId, setPairId] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [currentMode, setCurrentMode] = useState(MODES.INTERMITTENT); // Estado del Modo
+  const [currentMode, setCurrentMode] = useState(MODES.INTERMITTENT);
+  const [uiThemeKey, setUiThemeKey] = useState(UI_STYLES.DEFAULT);
   
+  // Estados Multi-Jugador
+  const [partners, setPartners] = useState([]);
+  const [activePartner, setActivePartner] = useState(null);
+
   const heartScale = useSharedValue(0);
 
-  // Cargar datos y MODO al entrar
+  // --- 1. CARGA INICIAL DE DATOS ---
   useFocusEffect(
     useCallback(() => {
       const loadAll = async () => {
         try {
-          const pid = await AsyncStorage.getItem('pair_id');
-          const st = await AsyncStorage.getItem('current_status');
-          const mode = await AsyncStorage.getItem('app_mode'); // Cargamos el modo
+          // A. Cargamos la lista completa de socios
+          const list = await getPartners();
+          setPartners(list);
+
+          // A.1 Cargamos el tema de UI guardado
+          const savedUiTheme = await AsyncStorage.getItem('global_ui_theme');
+          if (savedUiTheme) setUiThemeKey(savedUiTheme);
+          // B. Recuperamos cuál fue el último que vimos
+          const lastActiveId = await AsyncStorage.getItem('active_partner_id');
+          let selected = null;
+
+          if (list.length > 0) {
+            // Buscamos el último activo, o si no existe, el primero de la lista
+            selected = list.find(p => p.id === lastActiveId) || list[0];
+          }
+
+          // C. Sincronizamos la pantalla con el socio seleccionado
+          if (selected) {
+            setActivePartner(selected);
+            setPairId(selected.id);
+            setStatus(selected.status);
+            // Si el socio tiene un modo guardado, lo usamos, si no, el por defecto
+            setCurrentMode(selected.mode || MODES.INTERMITTENT);
+            
+            // Guardamos las credenciales en AsyncStorage global para que el Chat pueda usarlas
+            await AsyncStorage.setItem('pair_id', selected.id);
+            await AsyncStorage.setItem('secret_key', selected.key);
+            await AsyncStorage.setItem('current_status', selected.status);
+          } else {
+            // Estado "Limbo" (Sin socios)
+            setActivePartner(null);
+            setPairId(null);
+            setStatus('WAITING');
+            setCurrentMode(MODES.INTERMITTENT);
+          }
           
-          if (pid) setPairId(pid);
-          if (st) setStatus(st);
-          if (mode) setCurrentMode(mode);
-          
-        } catch (e) { console.error(e); } 
-        finally { setLoading(false); }
+        } catch (e) { 
+          console.error("Error en loadAll:", e); 
+        } finally { 
+          setLoading(false); 
+        }
       };
       loadAll();
     }, [])
   );
 
+  // --- 2. CAMBIAR DE SOCIO (Al tocar la burbuja) ---
+  const switchPartner = async (partner) => {
+    setActivePartner(partner);
+    setPairId(partner.id);
+    setStatus(partner.status);
+    setCurrentMode(partner.mode || MODES.INTERMITTENT);
+    
+    // Actualizamos las globales para que MessagesScreen sepa con quién habla
+    await AsyncStorage.setItem('active_partner_id', partner.id);
+    await AsyncStorage.setItem('pair_id', partner.id);
+    await AsyncStorage.setItem('secret_key', partner.key);
+    await AsyncStorage.setItem('current_status', partner.status);
+  };
+
+  // Listeners para Links y Polling
   useEffect(() => {
     const subscription = Linking.addEventListener('url', handleDeepLink);
     Linking.getInitialURL().then((url) => { if (url) handleDeepLink({ url }); });
     return () => subscription.remove();
-  }, []);
+  }, [partners]); // Dependencia partners necesaria para saber longitudes
 
   useEffect(() => {
     if (!pairId) return;
     const interval = setInterval(() => { syncWithServer(); }, 3000);
     return () => clearInterval(interval);
-  }, [pairId]);
+  }, [pairId, activePartner]); // Dependencia activePartner para usar la clave correcta
 
-  // --- OBTENEMOS EL TEMA ACTUAL ---
+  // Obtenemos el tema visual actual
   const theme = getTheme(currentMode); 
 
+  // --- 3. GESTIÓN DEL LINK ENTRANTE (AÑADIR SOCIO) ---
   const handleDeepLink = async ({ url }) => {
     const { queryParams } = Linking.parse(url);
     if (queryParams?.pair_id && queryParams?.key) {
-      await AsyncStorage.setItem('pair_id', queryParams.pair_id);
-      await AsyncStorage.setItem('secret_key', queryParams.key);
-      setPairId(queryParams.pair_id);
-      try {
-        await apiFetch('/status/update', {
-            method: 'POST',
-            body: JSON.stringify({ pair_id: queryParams.pair_id, action: 'reset' })
-        });
-        setStatus('FRIENDS');
-        await AsyncStorage.setItem('current_status', 'FRIENDS');
-        Alert.alert("✅ Conectado", "Ya podéis hablar.");
-      } catch (e) { Alert.alert("Error", "Fallo de red."); }
+        
+        // Creamos el nuevo objeto socio
+        const newPartner = {
+            id: queryParams.pair_id,
+            key: queryParams.key,
+            status: 'FRIENDS',
+            name: `Vínculo ${partners.length + 1}`, // Nombre temporal
+            mode: MODES.INTERMITTENT
+        };
+
+        // Lo añadimos a la base de datos local
+        const updatedList = await addPartner(newPartner);
+        setPartners(updatedList);
+        
+        // Avisamos al servidor que hemos llegado
+        try {
+            await apiFetch('/status/update', {
+                method: 'POST',
+                body: JSON.stringify({ pair_id: queryParams.pair_id, action: 'reset' })
+            });
+            Alert.alert("✅ Conectado", "Nuevo vínculo añadido a tu lista.");
+            
+            // Cambiamos al nuevo socio inmediatamente
+            await switchPartner(newPartner);
+            
+        } catch (e) { 
+            Alert.alert("Error", "Fallo de red al conectar."); 
+        }
     }
   };
 
+  // --- 4. SINCRONIZACIÓN CON SERVIDOR (ESTADO Y MENSAJES) ---
   const syncWithServer = async (overrideId = null) => {
     const id = overrideId || pairId;
-    if (!id) return;
+    // Si no hay ID o no hay socio activo cargado, no hacemos nada
+    if (!id || !activePartner) return;
+
     try {
       const data = await apiFetch(`/status/${id}`);
+      
+      // A. Actualizar Estado Visual y en BD
       if (data.state && data.state !== status) {
         setStatus(data.state);
-        await AsyncStorage.setItem('current_status', data.state);
+        await updatePartnerStatus(activePartner.id, data.state);
+        // Actualizamos el objeto en memoria también
+        setActivePartner(prev => ({ ...prev, status: data.state }));
       }
-      // (Lógica de mensajes omitida por brevedad, es igual que antes)
-    } catch (err) { /* Offline */ }
+
+      // B. DESCIFRAR Y GUARDAR MENSAJES (Aquí usamos CryptoJS)
+      if (data.messages && data.messages.length > 0) {
+        const secretKey = activePartner.key;
+        
+        if (secretKey) {
+            const decryptedMsgs = data.messages.map(m => {
+              try {
+                // Desencriptamos el contenido que viene del servidor
+                const bytes = CryptoJS.AES.decrypt(m.content, secretKey);
+                const txt = bytes.toString(CryptoJS.enc.Utf8);
+                
+                // Si el texto está vacío, falló la desencriptación
+                if (!txt) return null;
+
+                return { 
+                    id: Date.now() + Math.random(), 
+                    text: txt, 
+                    isMe: false, // Si viene del servidor, es del otro (o eco)
+                    date: new Date().toISOString() 
+                };
+              } catch (e) { return null; }
+            }).filter(Boolean); // Filtramos nulos
+            
+            if (decryptedMsgs.length > 0) {
+                // Guardar en el historial de chat
+                const existing = await AsyncStorage.getItem(`chat_history_${id}`);                
+                const chat = existing ? JSON.parse(existing) : [];
+                
+                // Añadimos los nuevos arriba
+                await AsyncStorage.setItem(`chat_history_${id}`, JSON.stringify([...decryptedMsgs, ...chat]));                
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                // Opcional: Alert.alert("💌 Nuevo mensaje", `De: ${activePartner.name}`);
+            }
+        }
+      }
+    } catch (err) { /* Error silencioso en polling */ }
   };
 
+  // --- 5. ACCIONES DEL BOTÓN PRINCIPAL ---
   const handleAction = async () => {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     
-    // CASO 1: Crear enlace
+    // CASO A: Crear enlace nuevo (Si pulsamos el "+" o no hay nadie)
     if (!pairId) {
       const newId = uuidv4();
       const secretKey = Math.random().toString(36).substring(2) + Math.random().toString(36).substring(2);
-      setPairId(newId);
-      setStatus('WAITING');
-      await AsyncStorage.setItem('pair_id', newId);
-      await AsyncStorage.setItem('secret_key', secretKey);
-      await AsyncStorage.setItem('current_status', 'WAITING');
+      
+      // Creamos el socio localmente en modo ESPERA
+      const newP = { 
+          id: newId, 
+          key: secretKey, 
+          status: 'WAITING', 
+          name: 'Esperando...', 
+          mode: MODES.INTERMITTENT 
+      };
+      
+      const list = await addPartner(newP);
+      setPartners(list);
+      await switchPartner(newP);
+
+      // Inicializamos en el servidor
       try {
         await apiFetch('/status/update', {
           method: 'POST',
           body: JSON.stringify({ pair_id: newId, action: 'wait' }),
         });
-      } catch (e) {}
+      } catch (e) { console.error(e); }
+      
+      // Compartimos
       const link = Linking.createURL('invite', { queryParams: { pair_id: newId, key: secretKey } });
       await Share.share({ message: link, url: link });
       return;
     }
 
-    // CASO 2: Reenviar
+    // CASO B: Reenviar enlace (Si estamos esperando)
     if (status === 'WAITING') {
-        const secretKey = await AsyncStorage.getItem('secret_key');
-        const link = Linking.createURL('invite', { queryParams: { pair_id: pairId, key: secretKey } });
-        await Share.share({ message: link, url: link });
+        const secretKey = activePartner?.key; 
+        if (secretKey) {
+            const link = Linking.createURL('invite', { queryParams: { pair_id: pairId, key: secretKey } });
+            await Share.share({ message: link, url: link });
+        }
         return;
     }
 
-    // CASO 3: Cambiar estado
+    // CASO C: Cambiar estado (Lógica de la relación)
     let action = '';
     if (status === 'FRIENDS') action = 'request';
     else if (status === 'PENDING') action = 'accept';
@@ -132,24 +261,65 @@ export default function HomeScreen() {
             body: JSON.stringify({ pair_id: pairId, action }),
           });
           setStatus(response.state);
-          await AsyncStorage.setItem('current_status', response.state);
+          // Actualizamos persistencia
+          await updatePartnerStatus(pairId, response.state);
+          setActivePartner(prev => ({...prev, status: response.state}));
         } catch (e) {}
     }
+    
+    // Animación visual
     heartScale.value = withSpring(1, { damping: 5 });
     setTimeout(() => { heartScale.value = withSpring(0); }, 500);
   };
 
-  const animatedHeartStyle = useAnimatedStyle(() => ({ transform: [{ scale: heartScale.value }] }));
-
+const animatedHeartStyle = useAnimatedStyle(() => ({ transform: [{ scale: heartScale.value }] }));
+  
   if (loading) return <ActivityIndicator style={{flex:1}} size="large" color="#e91e63" />;
 
-  return (
-    // 1. APLICAMOS LOS COLORES DEL TEMA AQUÍ
-    <LinearGradient colors={theme.colors} style={styles.container}>
-      
+  const uiStyle = getUITheme(uiThemeKey);
+  const modeTheme = getTheme(currentMode); // Colores del modo (Gym, etc)
 
-      {/* 3. EMOJI DEL TEMA (Corazón, Fuego, Pesa...) */}
-      <Animated.Text style={[styles.heart, animatedHeartStyle]}>{theme.emoji}</Animated.Text>
+  // Si es default usamos gradiente, si no, una View normal con el fondo del tema
+  const ContainerComponent = uiThemeKey === UI_STYLES.DEFAULT ? LinearGradient : View;
+  const containerProps = uiThemeKey === UI_STYLES.DEFAULT 
+      ? { colors: modeTheme.colors, style: styles.container } 
+      : { style: [styles.container, uiStyle.container] };
+
+  return (
+    // IMPORTANTE: Aquí solo hay un contenedor, no dos anidados.
+    <ContainerComponent {...containerProps}>
+      
+      {/* BARRA SUPERIOR DE SOCIOS */}
+      <View style={styles.partnersBar}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            {/* Botón "+" */}
+            <TouchableOpacity 
+                style={[styles.avatar, !pairId && uiStyle.avatarActive]} 
+                onPress={() => {
+                    setPairId(null); 
+                    setStatus('WAITING'); 
+                    setActivePartner(null);
+                    setCurrentMode(MODES.INTERMITTENT);
+                }}
+            >
+                <Text style={{fontSize: 20}}>➕</Text>
+            </TouchableOpacity>
+
+            {/* Lista de socios */}
+            {partners.map((p) => (
+                <TouchableOpacity 
+                    key={p.id} 
+                    style={[styles.avatar, activePartner?.id === p.id && uiStyle.avatarActive]}
+                    onPress={() => switchPartner(p)}
+                >
+                    <Text style={{fontSize: 20}}>{getTheme(p.mode || MODES.INTERMITTENT).emoji}</Text>
+                </TouchableOpacity>
+            ))}
+        </ScrollView>
+      </View>
+
+      {/* EMOJI CENTRAL */}
+      <Animated.Text style={[styles.heart, animatedHeartStyle]}>{modeTheme.emoji}</Animated.Text>
       
       <Animatable.Text animation="bounceIn" style={styles.emoji}>
         {status === 'COUPLE' ? "😍" : 
@@ -157,35 +327,57 @@ export default function HomeScreen() {
          status === 'WAITING' ? "🔗" : "🙂"}
       </Animatable.Text>
 
-      {/* 4. TEXTOS DINÁMICOS SEGÚN EL MODO */}
-      <Text style={[styles.statusText, {color: theme.primary}]}>
-        {status === 'COUPLE' && `¡${theme.name}!`} 
-        {status === 'PENDING' && "Esperando respuesta..."}
-        {status === 'WAITING' && "Esperando conexión..."}
-        {status === 'FRIENDS' && "Solo Amigos"}
-      </Text>
+      {/* CONTENEDOR DEL TEXTO CENTRAL (Aplica estilos visuales como la "Tarjeta" del Bento o Retro) */}
+      <View style={[uiThemeKey !== UI_STYLES.DEFAULT && uiStyle.card, {padding: 20, alignItems: 'center', marginBottom: 20, width: '85%'}]}>
+          
+          <Text style={[styles.statusText, uiStyle.text, uiThemeKey === UI_STYLES.DEFAULT && {color: modeTheme.primary}]}>
+            {status === 'COUPLE' && `¡${modeTheme.name}!`} 
+            {status === 'PENDING' && "Esperando..."}
+            {status === 'WAITING' && "Esperando conexión..."}
+            {status === 'FRIENDS' && "Solo Amigos"}
+          </Text>
+          
+          {/* Nombre del Socio Activo (Feedback visual) */}
+          {activePartner && (
+            <Text style={[uiStyle.text, {fontSize: 14, opacity: 0.7}]}>
+                Con: {activePartner.name}
+            </Text>
+          )}
 
-      {/* 5. BOTÓN CON LOS TEXTOS DEL TEMA */}
-      <TouchableOpacity style={[styles.button, {backgroundColor: theme.primary}]} onPress={handleAction}>
-        <Text style={styles.buttonText}>
+      </View>
+
+      {/* BOTÓN DE ACCIÓN (Aplica estilo Retro/Brutalista/Bento) */}
+      <TouchableOpacity 
+          style={[
+              styles.button, 
+              uiStyle.button, 
+              uiThemeKey === UI_STYLES.DEFAULT && {backgroundColor: modeTheme.primary}
+          ]} 
+          onPress={handleAction}
+      >
+        <Text style={[styles.buttonText, uiStyle.text, uiThemeKey === UI_STYLES.DEFAULT && {color: '#fff'}]}>
           {!pairId ? "🔗 Crear Enlace Seguro" : 
            status === 'WAITING' ? "📤 Reenviar Enlace" :
-           status === 'FRIENDS' ? theme.buttonReq :   // Ej: "¿Entrenamos?"
-           status === 'PENDING' ? theme.buttonAcc :   // Ej: "Aceptar"
-           theme.buttonReset}                         // Ej: "Descanso"
+           status === 'FRIENDS' ? modeTheme.buttonReq :   
+           status === 'PENDING' ? modeTheme.buttonAcc :   
+           modeTheme.buttonReset}                         
         </Text>
       </TouchableOpacity>
 
-    </LinearGradient>
+    </ContainerComponent>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  emoji: { fontSize: 100, marginBottom: 20 },
-  statusText: { fontSize: 28, marginBottom: 40, fontWeight: 'bold', textAlign:'center', textShadowColor: 'rgba(255, 255, 255, 0.5)', textShadowOffset: {width: 1, height: 1}, textShadowRadius: 10 },
-  button: { paddingVertical: 15, paddingHorizontal: 40, borderRadius: 30, elevation: 5 },
-  buttonText: { color: '#fff', fontSize: 18, fontWeight: 'bold' },
-  heart: { position: 'absolute', top: 100, fontSize: 60 },
+  // Estilos de la barra superior
+  partnersBar: { position: 'absolute', top: 50, height: 70, width: '100%', paddingLeft: 20 },
+  avatar: { width: 50, height: 50, borderRadius: 25, backgroundColor: 'rgba(255,255,255,0.5)', justifyContent: 'center', alignItems: 'center', marginRight: 10, borderWidth: 2, borderColor: 'transparent' },
+  avatarActive: { borderColor: '#fff', backgroundColor: 'rgba(255,255,255,0.8)', transform: [{scale: 1.1}] },
   
+  emoji: { fontSize: 100, marginBottom: 20 },
+  statusText: { fontSize: 28, marginBottom: 10, fontWeight: 'bold', textAlign:'center' },
+  button: { paddingVertical: 15, paddingHorizontal: 40, borderRadius: 30, elevation: 5, marginTop: 20 },
+  buttonText: { color: '#fff', fontSize: 18, fontWeight: 'bold' },
+  heart: { position: 'absolute', top: 150, fontSize: 60 },
 });
