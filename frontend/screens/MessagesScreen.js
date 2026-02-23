@@ -6,6 +6,7 @@ import CryptoJS from 'crypto-js';
 import { apiFetch } from '../src/api/client';
 import { getPartners } from '../src/utils/partners';
 import { getCustomModes, getTheme, MODES } from '../src/utils/modes';
+import { getMyUserId } from '../src/utils/identity';
 
 export default function MessagesScreen() {
   const [status, setStatus] = useState(null);
@@ -54,34 +55,120 @@ export default function MessagesScreen() {
     }, [])
   );
 
-  useEffect(() => {
-    if (!pairId) return;
-    const loadChat = async () => {
-        const stored = await AsyncStorage.getItem(`chat_history_${pairId}`);
-        if (stored) setChatHistory(JSON.parse(stored));
-    };
-    const interval = setInterval(loadChat, 1000);
-    return () => clearInterval(interval);
-  }, [pairId]);
+  // ✅ NUEVO: Polling real al servidor, solo cuando Chat está visible
+  useFocusEffect(
+      useCallback(() => {
+          if (!pairId || !secretKey) return;
+
+          const pollMessages = async () => {
+              try {
+                  const myUserId = await getMyUserId();
+                  const data = await apiFetch(`/status/${pairId}/${myUserId}`);
+
+                  // Leer historial local actual
+                  const existing = await AsyncStorage.getItem(`chat_history_${pairId}`);
+                  const chat = existing ? JSON.parse(existing) : [];
+
+                  if (data.messages && data.messages.length > 0) {
+                      // Descifrar mensajes nuevos
+                      const decryptedMsgs = data.messages.map(m => {
+                          try {
+                              const bytes = CryptoJS.AES.decrypt(m.content, secretKey);
+                              const txt = bytes.toString(CryptoJS.enc.Utf8);
+                              if (!txt) return null;
+                              return { 
+                                  id: m.id, 
+                                  text: txt, 
+                                  isMe: false, 
+                                  date: new Date().toISOString() 
+                              };
+                          } catch { 
+                              return null; 
+                          }
+                      }).filter(Boolean);
+
+                      // Evitar duplicados
+                      const existingIds = new Set(chat.map(m => m.id));
+                      const newMsgs = decryptedMsgs.filter(m => !existingIds.has(m.id));
+
+                      if (newMsgs.length > 0) {
+                          const updated = [...newMsgs, ...chat];
+                          setChatHistory(updated);
+                          await AsyncStorage.setItem(
+                              `chat_history_${pairId}`, 
+                              JSON.stringify(updated)
+                          );
+                      }
+
+                      // ACK: confirmar que hemos recibido estos mensajes
+                      await apiFetch('/messages/ack', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                              pair_id: pairId,
+                              user_id: myUserId,
+                              message_ids: data.messages.map(m => m.id)
+                          })
+                      });
+                  } else {
+                      // No hay mensajes nuevos, pero refrescar el historial local
+                      setChatHistory(chat);
+                  }
+              } catch {
+                  // Sin conexión: al menos mostrar lo que hay en local
+                  const stored = await AsyncStorage.getItem(`chat_history_${pairId}`);
+                  if (stored) setChatHistory(JSON.parse(stored));
+              }
+          };
+
+          // Ejecutar inmediatamente al entrar en la pestaña
+          pollMessages();
+
+          // Después cada 3 segundos
+          const interval = setInterval(pollMessages, 3000);
+
+          // Cuando sales de la pestaña → se para
+          return () => clearInterval(interval);
+      }, [pairId, secretKey])
+  );
 
   const sendQuickMessage = async (msg) => {
-    if (!pairId || !secretKey) return Alert.alert("Error", "Falta vinculación o clave.");
+    if (!pairId || !secretKey) {
+      return Alert.alert("Error", "Falta vinculación o clave.");
+    }
 
     try {
-      const newMessage = { id: Date.now(), text: msg, isMe: true, date: new Date().toISOString(), status: 'sent' };
+      // 1) Obtener mi user_id único
+      const myUserId = await getMyUserId();
+
+      // 2) Añadir el mensaje al historial local (para verlo instantáneamente)
+      const newMessage = { 
+        id: `local_${Date.now()}`, 
+        text: msg, 
+        isMe: true, 
+        date: new Date().toISOString(), 
+        status: 'sent' 
+      };
       const updatedChat = [newMessage, ...chatHistory];
       setChatHistory(updatedChat);
       await AsyncStorage.setItem(`chat_history_${pairId}`, JSON.stringify(updatedChat));
 
+      // 3) Cifrar y enviar al servidor, con sender = myUserId (no 'me')
       const encryptedText = CryptoJS.AES.encrypt(msg, secretKey).toString();
       await apiFetch('/messages/send', {
         method: 'POST',
-        body: JSON.stringify({ pair_id: pairId, content: encryptedText, sender: 'me' })
+        body: JSON.stringify({ 
+          pair_id: pairId, 
+          content: encryptedText, 
+          sender: myUserId      // ← AQUÍ EL CAMBIO IMPORTANTE
+        })
       });
 
     } catch (error) {
-      if (error.status === 429) Alert.alert("⛔ Buzón Lleno", "El otro usuario tiene mensajes sin leer.");
-      else Alert.alert("❌ Error", "Fallo de conexión.");
+      if (error.status === 429) {
+        Alert.alert("⛔ Buzón Lleno", "El otro usuario tiene mensajes sin leer.");
+      } else {
+        Alert.alert("❌ Error", "Fallo de conexión.");
+      }
     }
   };
 

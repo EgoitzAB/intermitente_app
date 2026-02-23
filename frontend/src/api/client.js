@@ -1,18 +1,27 @@
 import Constants from 'expo-constants';
 
-const getBaseUrl = () => {
-  // 1. Extraemos la IP del host desde los metadatos de Expo
-  // Esto funciona tanto en emuladores como en dispositivos físicos
-  const debuggerHost = Constants.expoConfig?.hostUri || 
-                       Constants.manifest2?.extra?.expoGo?.debuggerHost;
+// ========================================
+// CAMBIA ESTA URL CUANDO TENGAS TU RENDER
+// ========================================
+const PRODUCTION_URL = 'https://tu-app.onrender.com';
 
-  if (debuggerHost) {
-    const ip = debuggerHost.split(':')[0]; // Extrae solo la IP, quitando el puerto (8081)
-    return `http://${ip}:8000`; // Apuntamos al puerto de tu FastAPI
+const getBaseUrl = () => {
+  // ¿Estamos en desarrollo con Expo Go?
+  if (__DEV__) {
+    const debuggerHost = Constants.expoConfig?.hostUri || 
+                         Constants.manifest2?.extra?.expoGo?.debuggerHost;
+
+    if (debuggerHost) {
+      const ip = debuggerHost.split(':')[0];
+      return `http://${ip}:8000`;
+    }
+
+    // Desarrollo pero sin debuggerHost (raro, pero por si acaso)
+    return 'http://localhost:8000';
   }
 
-  // 2. Si todo falla (o estás en producción), usa localhost o tu URL real
-  return 'http://localhost:8000';
+  // Producción: APK real instalada en un móvil
+  return PRODUCTION_URL;
 };
 
 export const BASE_URL = getBaseUrl();
@@ -30,12 +39,15 @@ export const apiFetch = async (endpoint, options = {}) => {
     });
 
     if (!response.ok) {
-      throw new Error(`Error: ${response.status}`);
+      // Guardamos el status para poder leerlo en el catch
+      const error = new Error(`Error: ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
 
     return await response.json();
   } catch (error) {
-    console.error(`Error en API (${url}):`, error);
+    console.error(`Error en API (${url}):`, error.message);
     throw error;
   }
 };

@@ -1,8 +1,9 @@
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Dict, List, Optional
+from typing import Dict, List
 import time
+import uuid
 
 app = FastAPI()
 
@@ -13,107 +14,143 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- CONFIGURACIÓN DE REGLAS (LO NUEVO) ---
-MAX_QUEUE_SIZE = 5          # Máximo 5 mensajes pendientes
-MAX_MESSAGE_AGE = 36 * 3600 # 36 horas en segundos
+# --- CONFIGURACIÓN ---
+MAX_QUEUE_SIZE = 5
+MAX_MESSAGE_AGE = 36 * 3600
 
 # MEMORIA RAM DEL SERVIDOR
-# Estructura: { "uuid": { "state": "FRIENDS", "timestamp": 123, "messages": [] } }
 sessions: Dict[str, dict] = {}
 
-# --- TUS MODELOS ORIGINALES + EL NUEVO PARA MENSAJES ---
+
+# --- MODELOS ---
 
 class StatusUpdate(BaseModel):
     pair_id: str
-    action: str  # "request", "accept", "reset"
+    action: str
 
 class MessageInput(BaseModel):
     pair_id: str
-    content: str # Aquí llegará el TEXTO CIFRADO
-    sender: str
+    content: str
+    sender: str    # Ahora recibirá el user_id REAL
 
-# --- FUNCIONES AUXILIARES (NUEVO) ---
+class MessageAck(BaseModel):
+    pair_id: str
+    user_id: str
+    message_ids: List[str]
 
-def cleanup_messages(pair_id):
-    """Borra mensajes viejos (>36h) sin tocar el estado"""
+
+# --- FUNCIONES AUXILIARES ---
+
+def get_or_create(pair_id: str) -> dict:
+    """Obtiene la sesión o crea una nueva"""
+    if pair_id not in sessions:
+        sessions[pair_id] = {
+            "state": "WAITING",
+            "timestamp": time.time(),
+            "messages": []
+        }
+    return sessions[pair_id]
+
+def cleanup_messages(pair_id: str):
+    """Borra mensajes viejos (>36h)"""
     if pair_id not in sessions:
         return
-    
-    current_time = time.time()
-    existing_msgs = sessions[pair_id].get("messages", [])
-    
-    # Filtramos solo los mensajes jóvenes
-    valid_messages = [
-        m for m in existing_msgs
-        if current_time - m["timestamp"] < MAX_MESSAGE_AGE
+    now = time.time()
+    sessions[pair_id]["messages"] = [
+        m for m in sessions[pair_id].get("messages", [])
+        if now - m["timestamp"] < MAX_MESSAGE_AGE
     ]
-    sessions[pair_id]["messages"] = valid_messages
+
 
 # --- ENDPOINTS ---
 
 @app.post("/status/update")
 async def update_status(update: StatusUpdate):
-    # Recuperamos sesión o creamos nueva con default WAITING si es la primera vez
-    current_session = sessions.get(update.pair_id, {"state": "WAITING", "messages": []}) # <--- CAMBIO AQUÍ (Default WAITING)
-    current_state = current_session.get("state", "WAITING") # <--- CAMBIO AQUÍ
-    
-    new_state = current_state
+    session = get_or_create(update.pair_id)
 
-    # --- AÑADE ESTO ---
-    if update.action == "wait":   # Inicializar
-        new_state = "WAITING"
-    # ------------------
-    elif update.action == "request":
-        new_state = "PENDING"
-    elif update.action == "accept":
-        new_state = "COUPLE"
-    elif update.action == "reset": 
-        new_state = "FRIENDS"
+    states = {
+        "wait": "WAITING",
+        "request": "PENDING",
+        "accept": "COUPLE",
+        "reset": "FRIENDS"
+    }
 
-    current_session["state"] = new_state
-    current_session["timestamp"] = time.time()
-    
-    sessions[update.pair_id] = current_session
-    
-    return sessions[update.pair_id]
+    if update.action not in states:
+        raise HTTPException(400, "Acción no válida")
 
-# TAMBIÉN CAMBIA EL GET PARA QUE EL DEFECTO SEA WAITING
-@app.get("/status/{pair_id}")
-async def get_status(pair_id: str):
+    session["state"] = states[update.action]
+    session["timestamp"] = time.time()
+
+    return session
+
+
+# NUEVO: Con user_id para filtrar mensajes
+@app.get("/status/{pair_id}/{user_id}")
+async def get_status(pair_id: str, user_id: str):
     cleanup_messages(pair_id)
-    # Si no existe, devolvemos WAITING en vez de FRIENDS
-    session = sessions.get(pair_id, {"state": "WAITING", "timestamp": time.time(), "messages": []}) # <--- CAMBIO AQUÍ
-    
-    response = session.copy()
-    if pair_id in sessions:
-        sessions[pair_id]["messages"] = [] 
-        
-    return response
+    session = get_or_create(pair_id)
+
+    # Solo mensajes que NO son tuyos
+    your_messages = [
+        m for m in session.get("messages", [])
+        if m["sender"] != user_id
+    ]
+
+    # NO borramos aquí. Esperamos el ACK.
+    return {
+        "state": session["state"],
+        "timestamp": session["timestamp"],
+        "messages": your_messages
+    }
+
+
+# ANTIGUO: Sigue funcionando para status/update que no necesita mensajes
+@app.get("/status/{pair_id}")
+async def get_status_legacy(pair_id: str):
+    cleanup_messages(pair_id)
+    session = get_or_create(pair_id)
+
+    return {
+        "state": session["state"],
+        "timestamp": session["timestamp"],
+        "messages": []    # Sin user_id no devolvemos mensajes
+    }
+
+
+# NUEVO: Confirmar lectura
+@app.post("/messages/ack")
+async def ack_messages(ack: MessageAck):
+    if ack.pair_id not in sessions:
+        return {"status": "ok"}
+
+    # Solo borramos los mensajes confirmados
+    sessions[ack.pair_id]["messages"] = [
+        m for m in sessions[ack.pair_id]["messages"]
+        if m["id"] not in ack.message_ids
+    ]
+
+    return {"status": "ok"}
+
 
 @app.post("/messages/send")
 async def send_message(msg: MessageInput):
-    # Si la pareja no existe, la inicializamos
-    if msg.pair_id not in sessions:
-        sessions[msg.pair_id] = {"state": "FRIENDS", "messages": []}
-    
-    # 1. Limpiamos mensajes caducados
+    session = get_or_create(msg.pair_id)
     cleanup_messages(msg.pair_id)
-    
-    # 2. REGLA DEL 5: Comprobamos si el buzón está lleno
-    current_queue = len(sessions[msg.pair_id].get("messages", []))
-    
-    if current_queue >= MAX_QUEUE_SIZE:
-        # Error 429: Too Many Requests (Buzón lleno)
-        raise HTTPException(status_code=429, detail="Buzón lleno")
 
-    # 3. Guardamos el mensaje (Contenido cifrado)
-    if "messages" not in sessions[msg.pair_id]:
-        sessions[msg.pair_id]["messages"] = []
+    if len(session.get("messages", [])) >= MAX_QUEUE_SIZE:
+        raise HTTPException(429, "Buzón lleno")
 
-    sessions[msg.pair_id]["messages"].append({
+    # Cada mensaje tiene ID único para el ACK
+    session["messages"].append({
+        "id": str(uuid.uuid4())[:8],
         "content": msg.content,
         "sender": msg.sender,
         "timestamp": time.time()
     })
-    
-    return {"status": "sent", "queue": current_queue + 1}
+
+    return {"status": "sent", "queue": len(session["messages"])}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "sessions": len(sessions)}

@@ -14,6 +14,7 @@ import CryptoJS from "crypto-js";
 import { getTheme, getCustomModes, MODES } from '../src/utils/modes'; // Importamos getCustomModes
 import { getPartners, addPartner, updatePartnerStatus } from '../src/utils/partners';
 import { UI_STYLES, getUITheme } from '../src/utils/uiThemes';
+import { getMyUserId } from '../src/utils/identity';
 
 export default function HomeScreen() {
   const navigation = useNavigation();
@@ -98,11 +99,23 @@ export default function HomeScreen() {
     return () => subscription.remove();
   }, [partners]); 
 
-  useEffect(() => {
-    if (!pairId) return;
-    const interval = setInterval(() => { syncWithServer(); }, 3000);
-    return () => clearInterval(interval);
-  }, [pairId, activePartner]); 
+  // ✅ NUEVO: Solo hace polling cuando la pestaña Home está visible
+  useFocusEffect(
+      useCallback(() => {
+          if (!pairId || !activePartner) return;
+
+          // Sincronizar inmediatamente al entrar
+          syncWithServer();
+
+          // Después cada 3 segundos
+          const interval = setInterval(() => {
+              syncWithServer();
+          }, 3000);
+
+          // Cuando sales de la pestaña → se para
+          return () => clearInterval(interval);
+      }, [pairId, activePartner])
+  );
 
   // --- OBTENER TEMAS AQUÍ, DE FORMA LIMPIA ---
   const uiStyle = getUITheme(uiThemeKey);
@@ -140,36 +153,71 @@ export default function HomeScreen() {
     if (!id || !activePartner) return;
 
     try {
-      const data = await apiFetch(`/status/${id}`);
-      
+      // 1) Obtener MI user_id
+      const myUserId = await getMyUserId();
+
+      // 2) Llamar al endpoint nuevo con user_id
+      const data = await apiFetch(`/status/${id}/${myUserId}`);
+
+      // 3) Actualizar estado de la relación si ha cambiado
       if (data.state && data.state !== status) {
         setStatus(data.state);
         await updatePartnerStatus(activePartner.id, data.state);
         setActivePartner(prev => ({ ...prev, status: data.state }));
       }
 
+      // 4) Procesar mensajes (si hay)
       if (data.messages && data.messages.length > 0) {
         const secretKey = activePartner.key;
-        
         if (secretKey) {
-            const decryptedMsgs = data.messages.map(m => {
-              try {
-                const bytes = CryptoJS.AES.decrypt(m.content, secretKey);
-                const txt = bytes.toString(CryptoJS.enc.Utf8);
-                if (!txt) return null;
-                return { id: Date.now() + Math.random(), text: txt, isMe: false, date: new Date().toISOString() };
-              } catch (e) { return null; }
-            }).filter(Boolean);
-            
-            if (decryptedMsgs.length > 0) {
-                const existing = await AsyncStorage.getItem(`chat_history_${id}`);                
-                const chat = existing ? JSON.parse(existing) : [];
-                await AsyncStorage.setItem(`chat_history_${id}`, JSON.stringify([...decryptedMsgs, ...chat]));                
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          // Descrifrar y mapear
+          const decryptedMsgs = data.messages.map(m => {
+            try {
+              const bytes = CryptoJS.AES.decrypt(m.content, secretKey);
+              const txt = bytes.toString(CryptoJS.enc.Utf8);
+              if (!txt) return null;
+              return { 
+                id: m.id,                  // USAMOS EL ID DEL SERVIDOR
+                text: txt, 
+                isMe: false, 
+                date: new Date().toISOString() 
+              };
+            } catch (e) { 
+              return null; 
             }
+          }).filter(Boolean);
+
+          if (decryptedMsgs.length > 0) {
+            // Leer historial local
+            const existing = await AsyncStorage.getItem(`chat_history_${id}`);
+            const chat = existing ? JSON.parse(existing) : [];
+
+            // Evitar duplicados por ID
+            const existingIds = new Set(chat.map(m => m.id));
+            const newMsgs = decryptedMsgs.filter(m => !existingIds.has(m.id));
+
+            if (newMsgs.length > 0) {
+              const updated = [...newMsgs, ...chat];
+              await AsyncStorage.setItem(`chat_history_${id}`, JSON.stringify(updated));
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            }
+
+            // 5) ACK: decirle al servidor que ya hemos recibido estos IDs
+            const ackIds = data.messages.map(m => m.id);
+            await apiFetch('/messages/ack', {
+              method: 'POST',
+              body: JSON.stringify({
+                pair_id: id,
+                user_id: myUserId,
+                message_ids: ackIds
+              })
+            });
+          }
         }
       }
-    } catch (err) { /* Error silencioso */ }
+    } catch (err) {
+      // silencioso
+    }
   };
 
   const handleAction = async () => {
