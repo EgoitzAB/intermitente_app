@@ -3,7 +3,7 @@ import Constants from 'expo-constants';
 // ========================================
 // CAMBIA ESTA URL CUANDO TENGAS TU RENDER
 // ========================================
-const PRODUCTION_URL = 'https://tu-app.onrender.com';
+const PRODUCTION_URL = 'https://intermitente-api.onrender.com';
 
 const getBaseUrl = () => {
   // ¿Estamos en desarrollo con Expo Go?
